@@ -24,8 +24,11 @@ adjust_map = {"不复权": "", "前复权": "qfq", "后复权": "hfq"}
 @st.cache_data(ttl=900, show_spinner=False)
 def load_history(kind: str, code: str, adj: str):
     if kind == "A股":
-        df = ak.stock_zh_a_hist(symbol=code, period="daily", start_date="20230101",
-                                end_date=pd.Timestamp.today().strftime("%Y%m%d"), adjust=adj)
+        # AkShare 1.20.46 起，A股历史行情接口更名为 stock_zh_a_hist_em
+        df = ak.stock_zh_a_hist_em(symbol=code, period="daily",
+                                   start_date="20230101",
+                                   end_date=pd.Timestamp.today().strftime("%Y%m%d"),
+                                   adjust=adj)
     else:
         df = ak.fund_etf_hist_em(symbol=code, period="daily", start_date="20230101",
                                  end_date=pd.Timestamp.today().strftime("%Y%m%d"), adjust="")
