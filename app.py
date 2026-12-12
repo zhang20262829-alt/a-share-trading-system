@@ -253,15 +253,14 @@ if st.button("获取行情并分析", type="primary"):
             else:
                 st.caption("当前全部历史数据中尚未出现符合条件的信号。")
 
-        recent_signals = data.loc[data["buy_signal"], ["date", "close", "MA20", "MA60", "RSI14"]].tail(10).copy()
+        signal_data = data.copy()
+        signal_data["次日模拟买入日期"] = signal_data["date"].shift(-1)
+        signal_data["次日开盘参考价"] = signal_data["open"].shift(-1)
+        recent_signals = signal_data.loc[signal_data["buy_signal"],
+            ["date", "次日模拟买入日期", "close", "次日开盘参考价", "MA20", "MA60", "RSI14"]].tail(10).copy()
         if not recent_signals.empty:
             recent_signals = recent_signals.rename(columns={"date":"信号日期", "close":"信号日收盘价"})
-            recent_signals["次日模拟买入日期"] = recent_signals["信号日期"].shift(-1)
-            # 次日开盘价用于核对回测成交；最后一个信号若无下一交易日则留空。
-            dates = data[["date", "open"]].copy()
-            recent_signals = recent_signals.merge(dates.rename(columns={"date":"次日模拟买入日期", "open":"次日开盘参考价"}),
-                                                  on="次日模拟买入日期", how="left")
-            st.caption("以下是全历史最近10次信号。图上的三角形标记在信号日；回测实际按下一交易日开盘价模拟买入。")
+            st.caption("以下是全历史最近10次信号。图上的三角形标记在信号日；回测实际按紧接着的下一交易日开盘价模拟买入。")
             st.dataframe(recent_signals, use_container_width=True, hide_index=True)
         else:
             st.info("当前全部历史数据中没有符合条件的买入信号。")
