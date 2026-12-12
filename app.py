@@ -431,6 +431,42 @@ if st.button("获取行情并分析", type="primary"):
         if max_account_loss < risk_per_trade:
             st.warning("单笔风险预算已高于账户最大可接受亏损，请先调整风险参数。")
 
+
+        st.subheader("固定止损 vs 动态止损：历史效果对比")
+        st.caption("采用同一历史行情、同一买入信号、同一次日开盘入场、同一初始止损、同一仓位算法、同一止盈目标和持有期限；唯一差异是动态组在收盘后上移止损、下一交易日生效，固定组始终保持初始止损。这样比较的是止损管理方式本身，而不是不同买点。")
+        stop_compare_rows = []
+        stop_compare_details = []
+        for strategy_name, signal_col in strategy_map.items():
+            for stop_mode, dynamic_flag in [("固定止损", False), ("动态止损", True)]:
+                cmp_trades, cmp_curve = backtest_strategy(
+                    data, signal_col, asset_type, capital, risk_per_trade, reward_risk,
+                    int(max_holding), commission_pct, stock_stamp_pct,
+                    min_commission=5.0, lot_size=100, use_market_filter=True,
+                    use_dynamic_stop=dynamic_flag
+                )
+                cmp_stats = summarize_backtest(cmp_trades, cmp_curve, capital)
+                avg_hold = round(float(cmp_trades["持有交易日"].mean()), 2) if not cmp_trades.empty else np.nan
+                stop_count = int(cmp_trades["退出原因"].astype(str).str.contains("止损").sum()) if not cmp_trades.empty else 0
+                stop_compare_rows.append({
+                    "买入策略": strategy_name, "止损方式": stop_mode,
+                    "交易次数": cmp_stats["交易次数"], "胜率(%)": cmp_stats["胜率(%)"],
+                    "累计收益率(%)": cmp_stats["累计收益率(%)"], "净盈亏(元)": cmp_stats["净盈亏"],
+                    "最大回撤(%)": cmp_stats["最大回撤(%)"], "盈利因子": cmp_stats["盈利因子"],
+                    "止损退出次数": stop_count, "平均持有日": avg_hold
+                })
+                if not cmp_trades.empty:
+                    detail = cmp_trades.copy()
+                    detail.insert(0, "止损方式", stop_mode)
+                    detail.insert(0, "买入策略", strategy_name)
+                    stop_compare_details.append(detail)
+        stop_compare_df = pd.DataFrame(stop_compare_rows)
+        st.dataframe(stop_compare_df, use_container_width=True, hide_index=True)
+        if stop_compare_details:
+            with st.expander("查看固定/动态止损逐笔交易明细"):
+                st.dataframe(pd.concat(stop_compare_details, ignore_index=True),
+                             use_container_width=True, hide_index=True)
+        st.caption("解读重点：不能只看胜率。应同时比较净盈亏、最大回撤、盈利因子、平均持有日和交易次数。若样本数量少或交易集中于单一行情阶段，结果不稳定；该对比是历史模拟，不代表未来效果。日线数据无法还原盘中先后顺序，若同日触及止损与止盈，回测采用止损优先的保守处理。")
+
         st.subheader("历史回测")
         st.caption(f"规则：市场环境必须为上涨趋势；信号日收盘确认、下一交易日开盘买入；初始止损结合ATR×2与近10日结构低点；持仓期间按最高价-3×ATR追踪止损，收盘后更新、下一交易日生效；设定盈亏比止盈、最长持仓到期退出。回测使用全部历史数据（{data['date'].iloc[0].date()}至{data['date'].iloc[-1].date()}），K线图仅展示最近180个交易日。A股按100股整数手；手续费按侧边栏参数估算。")
         trades, curve = backtest_strategy(data, "buy_signal", asset_type, capital, risk_per_trade, reward_risk,
