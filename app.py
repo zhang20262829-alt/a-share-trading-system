@@ -250,14 +250,17 @@ if st.button("获取行情并分析", type="primary"):
         atr = float(last["ATR14"]) if pd.notna(last["ATR14"]) else price * 0.03
         stop_price = max(0.01, price - 2 * atr)
         risk_per_share = max(0.01, price - stop_price)
-        shares = int(risk_per_trade / risk_per_share)
+        estimated_fee_per_share = max(price * commission_pct, 5.0 / 100) * 2
         if asset_type == "A股":
+            estimated_fee_per_share += price * stock_stamp_pct
+        shares = int(risk_per_trade / (risk_per_share + estimated_fee_per_share))
+        if asset_type in ["A股", "ETF"]:
             shares = (shares // 100) * 100
         shares = min(max(0, shares), int(capital / price))
         if asset_type == "A股":
             shares = (shares // 100) * 100
         invest = shares * price
-        stop_loss = shares * risk_per_share
+        stop_loss = shares * (risk_per_share + estimated_fee_per_share)
         target_price = price + risk_per_share * reward_risk
 
         c1, c2, c3, c4 = st.columns(4)
@@ -346,7 +349,7 @@ if st.button("获取行情并分析", type="primary"):
         if accuracy_frames:
             all_checks = pd.concat(accuracy_frames, ignore_index=True)
             all_checks = all_checks[all_checks["验证结果"].isin(
-                ["成功（达到止盈）", "成功（到期仍盈利）", "失败（触发止损）", "失败（到期亏损/持平）"]
+                ["成功（净盈利）", "失败（净亏损/持平）", "成功（达到止盈）", "成功（到期仍盈利）", "失败（触发止损）", "失败（到期亏损/持平）"]
             )]
             summary_rows = []
             for strategy_name in strategy_map:
@@ -371,7 +374,7 @@ if st.button("获取行情并分析", type="primary"):
         if shares == 0:
             st.warning("按当前风险预算、止损距离和本金，无法买入一个最小交易单位。不要为凑整而突破风险上限。")
         if stop_loss > risk_per_trade + 0.01:
-            st.warning("测算风险超过单笔预算，请减少仓位或重新评估止损。")
+            st.warning("含估算交易费用后的测算风险超过单笔预算，请减少仓位或重新评估止损。")
         if max_account_loss < risk_per_trade:
             st.warning("单笔风险预算已高于账户最大可接受亏损，请先调整风险参数。")
 
