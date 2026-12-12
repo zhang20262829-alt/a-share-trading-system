@@ -231,9 +231,13 @@ if st.button("获取行情并分析", type="primary"):
         if latest_signal:
             st.success("最新交易日触发趋势型买入观察信号。信号在收盘后确认，策略回测按下一交易日开盘价模拟买入；不等于保证上涨。")
         else:
-            most_recent = data.loc[data["buy_signal"], "date"]
-            if len(most_recent):
-                st.info(f"最新交易日没有新买入信号；最近一次信号日期：{most_recent.iloc[-1].date()}。")
+            # 图表只展示最近180个交易日；同时明确区分图表区间信号与全历史信号，避免日期看起来超出图表范围。
+            visible_signals = plot_data.loc[plot_data["buy_signal"], "date"]
+            all_signals = data.loc[data["buy_signal"], "date"]
+            if len(visible_signals):
+                st.info(f"最近180个交易日内最近一次买入观察信号：{visible_signals.iloc[-1].date()}；最新交易日未触发新信号。")
+            elif len(all_signals):
+                st.info(f"最近180个交易日内没有买入观察信号；全历史最近一次信号为{all_signals.iloc[-1].date()}（早于当前K线图展示区间）。")
             else:
                 st.info("当前历史区间内尚未出现符合条件的买入信号。")
 
