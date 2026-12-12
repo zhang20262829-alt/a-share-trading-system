@@ -12,7 +12,7 @@ with st.sidebar:
     st.header("交易体系参数")
     capital = st.number_input("账户本金（元）", min_value=100.0, value=5000.0, step=500.0)
     max_account_loss = st.number_input("账户最大可接受亏损（元）", min_value=10.0, value=500.0, step=10.0)
-    risk_per_trade = st.number_input("单笔计划风险（元）", min_value=1.0, value=50.0, step=5.0)
+    risk_per_trade = st.number_input("单笔计划风险（元）", min_value=1.0, value=100.0, step=5.0)
     reward_risk = st.number_input("目标盈亏比", min_value=1.0, value=2.5, step=0.5)
     max_holding = st.number_input("最长持仓（交易日）", min_value=1, value=15, step=1)
 
