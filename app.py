@@ -126,10 +126,10 @@ def add_indicators(df):
     return data
 
 
-def evaluate_signal_history(data, signal_col, kind, rr, hold_limit, commission, stamp_tax):
+def evaluate_signal_history(data, signal_col, kind, rr, hold_limit, commission, stamp_tax, capital=5000, risk_budget=100):
     """按真实持仓顺序验证单一策略；持仓期间出现的后续信号不重复开仓。"""
     trades, _ = backtest_strategy(
-        data, signal_col, asset_type=kind, initial_cash=5000, risk_budget=100,
+        data, signal_col, asset_type=kind, initial_cash=capital, risk_budget=risk_budget,
         reward_risk=rr, max_holding=hold_limit, commission=commission,
         stamp_tax=stamp_tax, min_commission=5.0, lot_size=100
     )
@@ -327,7 +327,7 @@ if st.button("获取行情并分析", type="primary"):
         recent_start = max(0, len(data) - 10)
         for strategy_name, signal_col in strategy_map.items():
             checked = evaluate_signal_history(data, signal_col, asset_type, reward_risk,
-                                              int(max_holding), commission_pct, stock_stamp_pct)
+                                              int(max_holding), commission_pct, stock_stamp_pct, capital, risk_per_trade)
             if not checked.empty:
                 checked["策略名称"] = strategy_name
                 accuracy_frames.append(checked)
