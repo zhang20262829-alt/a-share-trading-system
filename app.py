@@ -120,7 +120,14 @@ def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stam
                     position = {"entry": entry, "stop": stop,
                                 "target": entry + per_share_risk * rr,
                                 "qty": qty, "entry_i": i, "entry_date": row["date"]}
-        equity_curve.append({"date": row["date"], "equity": equity})
+        marked_equity = equity
+        if position is not None:
+            unrealized = (float(row["close"]) - position["entry"]) * position["qty"]
+            estimated_fees = (position["entry"] * position["qty"] + float(row["close"]) * position["qty"]) * commission
+            if kind == "A股":
+                estimated_fees += float(row["close"]) * position["qty"] * stamp_tax
+            marked_equity += unrealized - estimated_fees
+        equity_curve.append({"date": row["date"], "equity": marked_equity})
     # 回测结束仍持仓的交易按最后收盘价平仓，计入结果。
     if position is not None:
         row = data.iloc[-1]
