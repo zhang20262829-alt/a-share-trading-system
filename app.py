@@ -99,9 +99,11 @@ def add_indicators(df):
                     (data["high"] - prev_close).abs(),
                     (data["low"] - prev_close).abs()], axis=1).max(axis=1)
     data["ATR14"] = tr.rolling(14).mean()
-    # 收盘后确认的趋势信号：MA20上穿MA60，收盘价在MA20上方且RSI处于50至70。
-    cross_up = (data["MA20"] > data["MA60"]) & (data["MA20"].shift(1) <= data["MA60"].shift(1))
-    data["buy_signal"] = cross_up & (data["close"] > data["MA20"]) & data["RSI14"].between(50, 70)
+    # 收盘后确认的趋势信号：MA20当日上穿MA60，收盘价在MA20上方且RSI处于50至70。
+    data["ma_cross_up"] = (data["MA20"] > data["MA60"]) & (data["MA20"].shift(1) <= data["MA60"].shift(1))
+    data["above_ma20"] = data["close"] > data["MA20"]
+    data["rsi_in_range"] = data["RSI14"].between(50, 70, inclusive="both")
+    data["buy_signal"] = data["ma_cross_up"] & data["above_ma20"] & data["rsi_in_range"]
     return data
 
 def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stamp_tax):
@@ -133,7 +135,7 @@ def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stam
                     fees += exit_price * qty * stamp_tax
                 net = gross - fees
                 equity += net
-                trades.append({"买入日期": position["entry_date"], "卖出日期": row["date"],
+                trades.append({"信号日期": position["signal_date"], "买入日期": position["entry_date"], "卖出日期": row["date"],
                                "买入价": entry, "卖出价": exit_price, "数量": qty,
                                "净盈亏": net, "收益率(%)": net / (entry * qty) * 100 if entry * qty else 0,
                                "持有交易日": held, "退出原因": reason})
@@ -154,7 +156,8 @@ def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stam
                 if qty > 0:
                     position = {"entry": entry, "stop": stop,
                                 "target": entry + per_share_risk * rr,
-                                "qty": qty, "entry_i": i, "entry_date": row["date"]}
+                                "qty": qty, "entry_i": i, "entry_date": row["date"],
+                                "signal_date": data.iloc[i - 1]["date"]}
         marked_equity = equity
         if position is not None:
             unrealized = (float(row["close"]) - position["entry"]) * position["qty"]
@@ -174,7 +177,7 @@ def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stam
             fees += exit_price * qty * stamp_tax
         net = gross - fees
         equity += net
-        trades.append({"买入日期": position["entry_date"], "卖出日期": row["date"],
+        trades.append({"信号日期": position["signal_date"], "买入日期": position["entry_date"], "卖出日期": row["date"],
                        "买入价": position["entry"], "卖出价": exit_price, "数量": qty,
                        "净盈亏": net, "收益率(%)": net / (position["entry"] * qty) * 100,
                        "持有交易日": len(data) - position["entry_i"], "退出原因": "回测结束平仓"})
@@ -221,7 +224,7 @@ if st.button("获取行情并分析", type="primary"):
         if not buys.empty:
             fig.add_trace(go.Scatter(x=buys["date"], y=buys["low"] * 0.985, mode="markers+text",
                                      text=["买入"] * len(buys), textposition="bottom center",
-                                     marker=dict(symbol="triangle-up", size=11), name="买入信号"), row=1, col=1)
+                                     marker=dict(symbol="triangle-up", size=11), name="信号日（次日开盘模拟买入）"), row=1, col=1)
         if "volume" in plot_data.columns:
             fig.add_trace(go.Bar(x=plot_data["date"], y=plot_data["volume"], name="成交量"), row=2, col=1)
         fig.update_layout(height=680, xaxis_rangeslider_visible=False, legend_orientation="h",
@@ -231,15 +234,37 @@ if st.button("获取行情并分析", type="primary"):
         if latest_signal:
             st.success("最新交易日触发趋势型买入观察信号。信号在收盘后确认，策略回测按下一交易日开盘价模拟买入；不等于保证上涨。")
         else:
-            # 图表只展示最近180个交易日；同时明确区分图表区间信号与全历史信号，避免日期看起来超出图表范围。
+            # 分别说明最新交易日未满足的条件，避免将历史信号误认为当前信号。
+            failed = []
+            if not bool(last["ma_cross_up"]):
+                failed.append("最新交易日没有出现MA20上穿MA60（这是当前策略的触发条件）")
+            if not bool(last["above_ma20"]):
+                failed.append("收盘价未站上MA20")
+            if not bool(last["rsi_in_range"]):
+                rsi_now = float(last["RSI14"]) if pd.notna(last["RSI14"]) else float("nan")
+                failed.append(f"RSI不在50—70区间（当前{rsi_now:.1f}）" if np.isfinite(rsi_now) else "RSI数据不足")
+            st.warning("最新交易日没有触发买入信号。未满足条件：" + "；".join(failed) + "。")
             visible_signals = plot_data.loc[plot_data["buy_signal"], "date"]
             all_signals = data.loc[data["buy_signal"], "date"]
             if len(visible_signals):
-                st.info(f"最近180个交易日内最近一次买入观察信号：{visible_signals.iloc[-1].date()}；最新交易日未触发新信号。")
+                st.caption(f"最近180个交易日内最近一次信号日：{visible_signals.iloc[-1].date()}。")
             elif len(all_signals):
-                st.info(f"最近180个交易日内没有买入观察信号；全历史最近一次信号为{all_signals.iloc[-1].date()}（早于当前K线图展示区间）。")
+                st.caption(f"最近180个交易日内没有信号；全历史最近信号日：{all_signals.iloc[-1].date()}（早于当前K线图范围）。")
             else:
-                st.info("当前历史区间内尚未出现符合条件的买入信号。")
+                st.caption("当前全部历史数据中尚未出现符合条件的信号。")
+
+        recent_signals = data.loc[data["buy_signal"], ["date", "close", "MA20", "MA60", "RSI14"]].tail(10).copy()
+        if not recent_signals.empty:
+            recent_signals = recent_signals.rename(columns={"date":"信号日期", "close":"信号日收盘价"})
+            recent_signals["次日模拟买入日期"] = recent_signals["信号日期"].shift(-1)
+            # 次日开盘价用于核对回测成交；最后一个信号若无下一交易日则留空。
+            dates = data[["date", "open"]].copy()
+            recent_signals = recent_signals.merge(dates.rename(columns={"date":"次日模拟买入日期", "open":"次日开盘参考价"}),
+                                                  on="次日模拟买入日期", how="left")
+            st.caption("以下是全历史最近10次信号。图上的三角形标记在信号日；回测实际按下一交易日开盘价模拟买入。")
+            st.dataframe(recent_signals, use_container_width=True, hide_index=True)
+        else:
+            st.info("当前全部历史数据中没有符合条件的买入信号。")
 
         st.subheader("风险预算测算（按最新收盘价示例）")
         a, b, c, d = st.columns(4)
@@ -256,7 +281,7 @@ if st.button("获取行情并分析", type="primary"):
             st.warning("单笔风险预算已高于账户最大可接受亏损，请先调整风险参数。")
 
         st.subheader("历史回测")
-        st.caption("规则：MA20上穿MA60、收盘价高于MA20且RSI为50–70时产生信号；下一交易日开盘买入；ATR×2止损、设定盈亏比止盈、最长持仓到期退出。A股按100股整数手；手续费按侧边栏参数估算。")
+        st.caption(f"规则：MA20上穿MA60、收盘价高于MA20且RSI为50–70时产生信号；下一交易日开盘买入；ATR×2止损、设定盈亏比止盈、最长持仓到期退出。回测使用全部历史数据（{data['date'].iloc[0].date()}至{data['date'].iloc[-1].date()}），K线图仅展示最近180个交易日。A股按100股整数手；手续费按侧边栏参数估算。")
         trades, curve = run_backtest(data, asset_type, capital, risk_per_trade, reward_risk,
                                      int(max_holding), commission_pct, stock_stamp_pct)
         if not curve.empty:
