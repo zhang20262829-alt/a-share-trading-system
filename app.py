@@ -24,31 +24,66 @@ symbol = st.text_input("证券代码", value="600519" if asset_type == "A股" el
 adjust = st.selectbox("复权方式（A股）", ["不复权", "前复权", "后复权"], index=1) if asset_type == "A股" else "不复权"
 adjust_map = {"不复权": "", "前复权": "qfq", "后复权": "hfq"}
 
-@st.cache_data(ttl=900, show_spinner=False)
-def load_history(kind: str, code: str, adj: str):
-    if kind == "A股":
-        df = ak.stock_zh_a_hist_em(symbol=code, period="daily",
-                                  start_date="20200101",
-                                  end_date=pd.Timestamp.today().strftime("%Y%m%d"),
-                                  adjust=adj)
-    else:
-        df = ak.fund_etf_hist_em(symbol=code, period="daily",
-                                 start_date="20200101",
-                                 end_date=pd.Timestamp.today().strftime("%Y%m%d"), adjust="")
+def normalize_history(df, source_name):
     if df is None or df.empty:
-        raise ValueError("没有获取到行情数据，请检查代码或稍后重试。")
-    df = df.rename(columns={"日期":"date","开盘":"open","收盘":"close","最高":"high","最低":"low",
-                            "成交量":"volume","成交额":"amount","振幅":"amplitude","换手率":"turnover"})
+        raise ValueError(f"{source_name}返回空数据")
+    # 兼容东方财富中文列名，以及腾讯/新浪英文列名
+    df = df.rename(columns={
+        "日期":"date", "开盘":"open", "收盘":"close", "最高":"high", "最低":"low",
+        "成交量":"volume", "成交额":"amount", "振幅":"amplitude", "换手率":"turnover",
+        "成交量(手)":"volume", "日期时间":"date"
+    })
     required = ["date", "open", "close", "high", "low"]
     missing = [c for c in required if c not in df.columns]
     if missing:
-        raise ValueError("行情字段不完整：" + ", ".join(missing))
+        raise ValueError(f"{source_name}行情字段不完整：{', '.join(missing)}")
     for c in ["open", "close", "high", "low", "volume", "amount", "amplitude", "turnover"]:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.dropna(subset=["open", "close", "high", "low"]).sort_values("date").reset_index(drop=True)
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = df.dropna(subset=["date", "open", "close", "high", "low"]).sort_values("date").reset_index(drop=True)
+    if df.empty:
+        raise ValueError(f"{source_name}没有可用的有效K线")
+    df.attrs["data_source"] = source_name
     return df
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_history(kind: str, code: str, adj: str):
+    end_date = pd.Timestamp.today().strftime("%Y%m%d")
+    errors = []
+    if kind == "A股":
+        # 东方财富为主源；被限流/断连时自动切换腾讯历史日线。
+        providers = [
+            ("东方财富", lambda: ak.stock_zh_a_hist_em(
+                symbol=code, period="daily", start_date="20200101",
+                end_date=end_date, adjust=adj
+            )),
+            ("腾讯备用源", lambda: ak.stock_zh_a_hist_tx(
+                symbol=code, start_date="20200101", end_date=end_date, adjust=adj
+            )),
+        ]
+    else:
+        # ETF 主用东方财富；备用新浪。新浪代码需带 sh/sz 市场前缀。
+        market = "sh" if code.startswith(("5", "6", "9")) else "sz"
+        providers = [
+            ("东方财富", lambda: ak.fund_etf_hist_em(
+                symbol=code, period="daily", start_date="20200101",
+                end_date=end_date, adjust=""
+            )),
+            ("新浪备用源", lambda: ak.fund_etf_hist_sina(symbol=market + code)),
+        ]
+    for source_name, fetcher in providers:
+        try:
+            df = normalize_history(fetcher(), source_name)
+            # 新浪ETF接口可能返回全量历史，统一截取所需区间。
+            df = df[df["date"] >= pd.Timestamp("2020-01-01")].reset_index(drop=True)
+            if not df.empty:
+                return df
+            errors.append(f"{source_name}: 查询区间内无数据")
+        except Exception as exc:
+            errors.append(f"{source_name}: {str(exc)[:220]}")
+    raise RuntimeError("所有行情数据源均获取失败。\n" + "\n".join(errors) +
+                       "\n建议等待几分钟后再试；若持续失败，请检查 Streamlit Cloud 网络或更新 AkShare。")
 
 def add_indicators(df):
     data = df.copy()
