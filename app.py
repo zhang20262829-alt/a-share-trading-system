@@ -1,8 +1,9 @@
-import math
 import streamlit as st
 import pandas as pd
 import numpy as np
 import akshare as ak
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 st.set_page_config(page_title="A股智能分析系统", page_icon="📈", layout="wide")
 st.title("📈 A股智能分析系统")
@@ -15,6 +16,8 @@ with st.sidebar:
     risk_per_trade = st.number_input("单笔计划风险（元）", min_value=1.0, value=100.0, step=5.0)
     reward_risk = st.number_input("目标盈亏比", min_value=1.0, value=2.5, step=0.5)
     max_holding = st.number_input("最长持仓（交易日）", min_value=1, value=15, step=1)
+    commission_pct = st.number_input("单边佣金费率（%）", min_value=0.0, value=0.03, step=0.01) / 100
+    stock_stamp_pct = st.number_input("A股卖出印花税（%）", min_value=0.0, value=0.05, step=0.01) / 100
 
 asset_type = st.radio("资产类型", ["A股", "ETF"], horizontal=True)
 symbol = st.text_input("证券代码", value="600519" if asset_type == "A股" else "510300").strip()
@@ -24,47 +27,125 @@ adjust_map = {"不复权": "", "前复权": "qfq", "后复权": "hfq"}
 @st.cache_data(ttl=900, show_spinner=False)
 def load_history(kind: str, code: str, adj: str):
     if kind == "A股":
-        # AkShare 1.20.46 起，A股历史行情接口更名为 stock_zh_a_hist_em
         df = ak.stock_zh_a_hist_em(symbol=code, period="daily",
-                                   start_date="20230101",
-                                   end_date=pd.Timestamp.today().strftime("%Y%m%d"),
-                                   adjust=adj)
+                                  start_date="20200101",
+                                  end_date=pd.Timestamp.today().strftime("%Y%m%d"),
+                                  adjust=adj)
     else:
-        df = ak.fund_etf_hist_em(symbol=code, period="daily", start_date="20230101",
+        df = ak.fund_etf_hist_em(symbol=code, period="daily",
+                                 start_date="20200101",
                                  end_date=pd.Timestamp.today().strftime("%Y%m%d"), adjust="")
     if df is None or df.empty:
         raise ValueError("没有获取到行情数据，请检查代码或稍后重试。")
     df = df.rename(columns={"日期":"date","开盘":"open","收盘":"close","最高":"high","最低":"low",
                             "成交量":"volume","成交额":"amount","振幅":"amplitude","换手率":"turnover"})
-    required = ["date","open","close","high","low"]
+    required = ["date", "open", "close", "high", "low"]
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError("行情字段不完整：" + ", ".join(missing))
-    for c in ["open","close","high","low","volume","amount","amplitude","turnover"]:
+    for c in ["open", "close", "high", "low", "volume", "amount", "amplitude", "turnover"]:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df["date"] = pd.to_datetime(df["date"])
-    df = df.dropna(subset=["close","high","low"]).sort_values("date").reset_index(drop=True)
+    df = df.dropna(subset=["open", "close", "high", "low"]).sort_values("date").reset_index(drop=True)
     return df
+
+def add_indicators(df):
+    data = df.copy()
+    data["MA20"] = data["close"].rolling(20).mean()
+    data["MA60"] = data["close"].rolling(60).mean()
+    delta = data["close"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    data["RSI14"] = 100 - (100 / (1 + rs))
+    prev_close = data["close"].shift(1)
+    tr = pd.concat([(data["high"] - data["low"]),
+                    (data["high"] - prev_close).abs(),
+                    (data["low"] - prev_close).abs()], axis=1).max(axis=1)
+    data["ATR14"] = tr.rolling(14).mean()
+    # 收盘后确认的趋势信号：MA20上穿MA60，收盘价在MA20上方且RSI处于50至70。
+    cross_up = (data["MA20"] > data["MA60"]) & (data["MA20"].shift(1) <= data["MA60"].shift(1))
+    data["buy_signal"] = cross_up & (data["close"] > data["MA20"]) & data["RSI14"].between(50, 70)
+    return data
+
+def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stamp_tax):
+    """信号日收盘确认，下一交易日开盘成交；止损/止盈同日触及时按止损优先的保守假设。"""
+    trades = []
+    position = None
+    equity = float(cash)
+    equity_curve = []
+    for i in range(len(data)):
+        row = data.iloc[i]
+        if position is not None:
+            entry = position["entry"]
+            stop = position["stop"]
+            target = position["target"]
+            held = i - position["entry_i"] + 1
+            exit_price = None
+            reason = None
+            if row["low"] <= stop:
+                exit_price, reason = stop, "止损"
+            elif row["high"] >= target:
+                exit_price, reason = target, "止盈"
+            elif held >= hold_limit:
+                exit_price, reason = float(row["close"]), "到期退出"
+            if exit_price is not None:
+                qty = position["qty"]
+                gross = (exit_price - entry) * qty
+                fees = (entry * qty + exit_price * qty) * commission
+                if kind == "A股":
+                    fees += exit_price * qty * stamp_tax
+                net = gross - fees
+                equity += net
+                trades.append({"买入日期": position["entry_date"], "卖出日期": row["date"],
+                               "买入价": entry, "卖出价": exit_price, "数量": qty,
+                               "净盈亏": net, "收益率(%)": net / (entry * qty) * 100 if entry * qty else 0,
+                               "持有交易日": held, "退出原因": reason})
+                position = None
+        # 仅在空仓时读取前一交易日收盘后形成的信号，避免同日收盘价成交的前视偏差。
+        if position is None and i > 0 and bool(data.iloc[i - 1]["buy_signal"]):
+            entry = float(row["open"])
+            atr = float(data.iloc[i - 1]["ATR14"]) if pd.notna(data.iloc[i - 1]["ATR14"]) else entry * 0.03
+            stop = max(0.01, entry - 2 * atr)
+            per_share_risk = entry - stop
+            if per_share_risk > 0:
+                qty = int(risk_budget / per_share_risk)
+                if kind == "A股":
+                    qty = (qty // 100) * 100
+                qty = min(qty, int(cash / entry))
+                if kind == "A股":
+                    qty = (qty // 100) * 100
+                if qty > 0:
+                    position = {"entry": entry, "stop": stop,
+                                "target": entry + per_share_risk * rr,
+                                "qty": qty, "entry_i": i, "entry_date": row["date"]}
+        equity_curve.append({"date": row["date"], "equity": equity})
+    # 回测结束仍持仓的交易按最后收盘价平仓，计入结果。
+    if position is not None:
+        row = data.iloc[-1]
+        qty = position["qty"]
+        exit_price = float(row["close"])
+        gross = (exit_price - position["entry"]) * qty
+        fees = (position["entry"] * qty + exit_price * qty) * commission
+        if kind == "A股":
+            fees += exit_price * qty * stamp_tax
+        net = gross - fees
+        equity += net
+        trades.append({"买入日期": position["entry_date"], "卖出日期": row["date"],
+                       "买入价": position["entry"], "卖出价": exit_price, "数量": qty,
+                       "净盈亏": net, "收益率(%)": net / (position["entry"] * qty) * 100,
+                       "持有交易日": len(data) - position["entry_i"], "退出原因": "回测结束平仓"})
+        if equity_curve:
+            equity_curve[-1]["equity"] = equity
+    return pd.DataFrame(trades), pd.DataFrame(equity_curve)
 
 if st.button("获取行情并分析", type="primary"):
     try:
-        with st.spinner("正在获取公开行情数据…"):
-            data = load_history(asset_type, symbol, adjust_map.get(adjust, ""))
-        if len(data) < 20:
-            st.warning("历史数据不足20个交易日，部分指标可能无法计算。")
-        data["MA20"] = data["close"].rolling(20).mean()
-        data["MA60"] = data["close"].rolling(60).mean()
-        delta = data["close"].diff()
-        gain = delta.clip(lower=0).rolling(14).mean()
-        loss = (-delta.clip(upper=0)).rolling(14).mean()
-        rs = gain / loss.replace(0, np.nan)
-        data["RSI14"] = 100 - (100 / (1 + rs))
-        prev_close = data["close"].shift(1)
-        tr = pd.concat([(data["high"]-data["low"]),
-                        (data["high"]-prev_close).abs(),
-                        (data["low"]-prev_close).abs()], axis=1).max(axis=1)
-        data["ATR14"] = tr.rolling(14).mean()
+        with st.spinner("正在获取公开行情并计算指标…"):
+            data = add_indicators(load_history(asset_type, symbol, adjust_map.get(adjust, "")))
+        if len(data) < 60:
+            st.warning("历史数据不足60个交易日，MA60和买入信号的参考价值有限。")
         last = data.iloc[-1]
         price = float(last["close"])
         atr = float(last["ATR14"]) if pd.notna(last["ATR14"]) else price * 0.03
@@ -73,47 +154,103 @@ if st.button("获取行情并分析", type="primary"):
         shares = int(risk_per_trade / risk_per_share)
         if asset_type == "A股":
             shares = (shares // 100) * 100
-        shares = max(0, shares)
+        shares = min(max(0, shares), int(capital / price))
+        if asset_type == "A股":
+            shares = (shares // 100) * 100
         invest = shares * price
         stop_loss = shares * risk_per_share
         target_price = price + risk_per_share * reward_risk
 
-        c1,c2,c3,c4 = st.columns(4)
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("最新收盘价", f"{price:.3f}")
         c2.metric("MA20", f"{last['MA20']:.3f}" if pd.notna(last["MA20"]) else "数据不足")
         c3.metric("MA60", f"{last['MA60']:.3f}" if pd.notna(last["MA60"]) else "数据不足")
         c4.metric("RSI(14)", f"{last['RSI14']:.1f}" if pd.notna(last["RSI14"]) else "数据不足")
 
-        st.subheader("趋势与行情")
-        st.line_chart(data.set_index("date")[["close","MA20","MA60"]].tail(120))
-        st.dataframe(data.tail(10), use_container_width=True, hide_index=True)
+        st.subheader("K线图与买入信号")
+        plot_data = data.tail(180).copy()
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                            row_heights=[0.75, 0.25], subplot_titles=("日K线 / 均线 / 买入信号", "成交量"))
+        fig.add_trace(go.Candlestick(x=plot_data["date"], open=plot_data["open"], high=plot_data["high"],
+                                     low=plot_data["low"], close=plot_data["close"], name="日K线"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=plot_data["date"], y=plot_data["MA20"], name="MA20", line=dict(width=1.4)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=plot_data["date"], y=plot_data["MA60"], name="MA60", line=dict(width=1.4)), row=1, col=1)
+        buys = plot_data[plot_data["buy_signal"]]
+        if not buys.empty:
+            fig.add_trace(go.Scatter(x=buys["date"], y=buys["low"] * 0.985, mode="markers+text",
+                                     text=["买入"] * len(buys), textposition="bottom center",
+                                     marker=dict(symbol="triangle-up", size=11), name="买入信号"), row=1, col=1)
+        if "volume" in plot_data.columns:
+            fig.add_trace(go.Bar(x=plot_data["date"], y=plot_data["volume"], name="成交量"), row=2, col=1)
+        fig.update_layout(height=680, xaxis_rangeslider_visible=False, legend_orientation="h",
+                          margin=dict(l=10, r=10, t=50, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+        latest_signal = bool(last["buy_signal"])
+        if latest_signal:
+            st.success("最新交易日触发趋势型买入观察信号。信号在收盘后确认，策略回测按下一交易日开盘价模拟买入；不等于保证上涨。")
+        else:
+            most_recent = data.loc[data["buy_signal"], "date"]
+            if len(most_recent):
+                st.info(f"最新交易日没有新买入信号；最近一次信号日期：{most_recent.iloc[-1].date()}。")
+            else:
+                st.info("当前历史区间内尚未出现符合条件的买入信号。")
 
         st.subheader("风险预算测算（按最新收盘价示例）")
-        a,b,c,d = st.columns(4)
+        a, b, c, d = st.columns(4)
         a.metric("参考止损价", f"{stop_price:.3f}")
         b.metric("建议股数", f"{shares:,}")
         c.metric("预计投入", f"¥{invest:,.2f}")
         d.metric("计划止损金额", f"¥{stop_loss:,.2f}")
         st.metric(f"目标价（盈亏比 1:{reward_risk:g}）", f"{target_price:.3f}")
         if shares == 0:
-            st.warning("按当前单笔风险预算和止损距离，无法买入一个最小交易单位。不要为了凑整而突破风险上限。")
+            st.warning("按当前风险预算、止损距离和本金，无法买入一个最小交易单位。不要为凑整而突破风险上限。")
         if stop_loss > risk_per_trade + 0.01:
             st.warning("测算风险超过单笔预算，请减少仓位或重新评估止损。")
-        if invest > capital:
-            st.warning("按此股数计算的投入超过账户本金，请降低股数。")
+        if max_account_loss < risk_per_trade:
+            st.warning("单笔风险预算已高于账户最大可接受亏损，请先调整风险参数。")
+
+        st.subheader("历史回测")
+        st.caption("规则：MA20上穿MA60、收盘价高于MA20且RSI为50–70时产生信号；下一交易日开盘买入；ATR×2止损、设定盈亏比止盈、最长持仓到期退出。A股按100股整数手；手续费按侧边栏参数估算。")
+        trades, curve = run_backtest(data, asset_type, capital, risk_per_trade, reward_risk,
+                                     int(max_holding), commission_pct, stock_stamp_pct)
+        if not curve.empty:
+            curve["peak"] = curve["equity"].cummax()
+            curve["drawdown"] = curve["equity"] / curve["peak"] - 1
+            total_return = (curve["equity"].iloc[-1] / capital - 1) * 100
+            max_dd = curve["drawdown"].min() * 100
+            wins = int((trades["净盈亏"] > 0).sum()) if not trades.empty else 0
+            win_rate = wins / len(trades) * 100 if not trades.empty else 0
+            net_profit = float(trades["净盈亏"].sum()) if not trades.empty else 0.0
+            gross_profit = float(trades.loc[trades["净盈亏"] > 0, "净盈亏"].sum()) if not trades.empty else 0.0
+            gross_loss = abs(float(trades.loc[trades["净盈亏"] < 0, "净盈亏"].sum())) if not trades.empty else 0.0
+            profit_factor = gross_profit / gross_loss if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0)
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("累计收益率", f"{total_return:.2f}%")
+            m2.metric("最大回撤", f"{max_dd:.2f}%")
+            m3.metric("交易次数", f"{len(trades)}")
+            m4.metric("胜率", f"{win_rate:.1f}%")
+            m5.metric("净盈亏", f"¥{net_profit:,.2f}")
+            st.line_chart(curve.set_index("date")[["equity"]], height=240)
+            st.write(f"盈利因子：**{profit_factor:.2f}**" if np.isfinite(profit_factor) else "盈利因子：**无亏损交易**")
+            if not trades.empty:
+                st.dataframe(trades, use_container_width=True, hide_index=True)
+                st.download_button("下载回测交易明细 CSV", trades.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{symbol}_backtest_trades.csv", mime="text/csv")
+            else:
+                st.info("该历史区间内没有完成的交易。可尝试更长历史区间或其他标的；不要为增加交易次数而随意放宽规则。")
 
         st.subheader("盘中入场过滤（需手动填写实时数据）")
-        x1,x2,x3 = st.columns(3)
+        x1, x2, x3 = st.columns(3)
         day_high = x1.number_input("当日最高价", min_value=0.0, value=price, step=0.01)
         day_low = x2.number_input("当日最低价", min_value=0.0, value=price, step=0.01)
         current = x3.number_input("当前价", min_value=0.0, value=price, step=0.01)
-        y1,y2,y3 = st.columns(3)
+        y1, y2, y3 = st.columns(3)
         vwap = y1.number_input("分时均价", min_value=0.0, value=price, step=0.01)
         intraday_amplitude = y2.number_input("当日振幅（%）", min_value=0.0, value=0.0, step=0.1)
         expected_pullback = y3.number_input("预计剩余交易时段回撤（%）", min_value=0.0, value=1.0, step=0.1)
         if day_high > 0 and day_low > 0 and day_high >= day_low and current > 0:
-            location = (current-day_low)/(day_high-day_low) if day_high != day_low else 0.5
-            vwap_gap = (current/vwap-1)*100 if vwap > 0 else 0
+            location = (current - day_low) / (day_high - day_low) if day_high != day_low else 0.5
+            vwap_gap = (current / vwap - 1) * 100 if vwap > 0 else 0
             st.write(f"当前处于日内区间约 **{location*100:.1f}%**；较分时均价 **{vwap_gap:+.2f}%**。")
             flags = []
             if location > 0.85: flags.append("价格靠近日内高位，追入风险偏高")
@@ -121,21 +258,22 @@ if st.button("获取行情并分析", type="primary"):
             if intraday_amplitude > 5: flags.append("日内振幅较大，波动风险偏高")
             if expected_pullback > 2: flags.append("预计剩余时段回撤超过2%，谨慎入场")
             if flags:
-                for f in flags: st.warning(f)
+                for flag in flags: st.warning(flag)
             else:
                 st.success("当前手动输入条件未触发上述风险提示；不代表买入信号。")
         else:
             st.info("请填写有效的当日高低价和当前价。")
-        st.caption(f"本次使用最近 {len(data)} 条日线数据；指标基于历史数据。最长持仓参数：{max_holding} 个交易日。")
+        st.caption(f"本次使用最近 {len(data)} 条日线数据；最长持仓参数：{max_holding} 个交易日。")
     except Exception as e:
         st.error(f"行情获取或分析失败：{e}")
         st.info("请核对证券代码、网络及 AkShare 数据接口状态。可稍后重试。")
 else:
     st.info("输入证券代码后点击“获取行情并分析”。A股代码示例：600519；ETF代码示例：510300。")
     st.markdown("""
-    **功能说明**
-    - 获取A股/ETF日线行情，计算 MA20、MA60、RSI14、ATR14。
-    - 按单笔风险预算估算仓位、止损价和目标价。
-    - 提供盘中价格位置、分时均价偏离、振幅及剩余时段回撤的人工过滤。
-    - 盘中回撤预估需要自行输入，不是自动预测；本工具不自动下单。
+    **本次新增功能**
+    - 交互式日K蜡烛图，叠加MA20、MA60、成交量和买入信号标记。
+    - 趋势型买入观察信号：MA20上穿MA60、收盘价在MA20上方、RSI为50–70。
+    - 历史回测：下一交易日开盘成交，ATR止损、目标盈亏比止盈、最长持仓退出。
+    - 回测统计累计收益率、最大回撤、交易次数、胜率、净盈亏，并支持下载交易明细。
+    **注意：** 回测是基于日线数据的规则模拟，不代表未来收益；未模拟涨跌停无法成交、滑点、停牌等全部市场微观因素。
     """)
