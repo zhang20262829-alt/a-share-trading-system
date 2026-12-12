@@ -4,7 +4,7 @@ import numpy as np
 import akshare as ak
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from strategy_engine import add_indicators as add_strategy_indicators, backtest_strategy, summarize_backtest
+from strategy_engine import add_indicators as add_strategy_indicators, backtest_strategy, summarize_backtest, initial_stop_price
 
 st.set_page_config(page_title="A股智能分析系统", page_icon="📈", layout="wide")
 st.title("📈 A股智能分析系统")
@@ -248,7 +248,8 @@ if st.button("获取行情并分析", type="primary"):
         last = data.iloc[-1]
         price = float(last["close"])
         atr = float(last["ATR14"]) if pd.notna(last["ATR14"]) else price * 0.03
-        stop_price = max(0.01, price - 2 * atr)
+        swing_low = float(last["swing_low_10"]) if "swing_low_10" in last.index and pd.notna(last["swing_low_10"]) else None
+        stop_price = initial_stop_price(price, atr, swing_low)
         risk_per_share = max(0.01, price - stop_price)
         estimated_fee_per_share = max(price * commission_pct, 5.0 / 100) * 2
         if asset_type == "A股":
@@ -268,6 +269,26 @@ if st.button("获取行情并分析", type="primary"):
         c2.metric("MA20", f"{last['MA20']:.3f}" if pd.notna(last["MA20"]) else "数据不足")
         c3.metric("MA60", f"{last['MA60']:.3f}" if pd.notna(last["MA60"]) else "数据不足")
         c4.metric("RSI(14)", f"{last['RSI14']:.1f}" if pd.notna(last["RSI14"]) else "数据不足")
+
+        regime = str(last.get("market_regime", "数据不足"))
+        regime_text = {
+            "上涨趋势": "允许寻找趋势买点；仍需满足策略信号、风险预算和入场过滤。",
+            "震荡": "趋势优势不足；暂停主动追买，等待方向确认。",
+            "下跌趋势": "趋势跟随策略暂停新买入，优先观望。",
+            "高波动": "波动过高，暂停新买入或等待ATR回落。"
+        }.get(regime, "历史数据不足，暂不判断市场环境。")
+        st.subheader("市场环境识别")
+        rg1, rg2, rg3 = st.columns(3)
+        rg1.metric("当前环境", regime)
+        rg2.metric("ATR/收盘价", f"{last['ATR_PCT']:.2f}%" if pd.notna(last.get("ATR_PCT", np.nan)) else "数据不足")
+        rg3.metric("MA60近5日斜率", f"{last['MA60_SLOPE_5']*100:+.2f}%" if pd.notna(last.get("MA60_SLOPE_5", np.nan)) else "数据不足")
+        if regime == "上涨趋势":
+            st.success(regime_text)
+        elif regime == "高波动":
+            st.warning(regime_text)
+        else:
+            st.info(regime_text)
+        st.caption("判定规则：ATR14/收盘价≥4%优先判为高波动；否则结合MA20与MA60相对位置、MA60近5日斜率和收盘价位置区分上涨、下跌与震荡。4%为待样本外验证的初始阈值。")
 
         st.subheader("K线图与买入信号")
         plot_data = data.tail(180).copy()
@@ -396,6 +417,7 @@ if st.button("获取行情并分析", type="primary"):
             st.caption("对比表为每种策略各自独立运行的单策略组合回测，持仓期间不叠加新仓；不能把三条策略的收益简单相加。")
 
         st.subheader("风险预算测算（按最新收盘价示例）")
+        st.caption("初始止损参考：ATR×2与近10日结构低点下方0.3×ATR，取更靠近买入价的一侧；动态止损：盈利达到1R后至少抬至成本价，并结合持仓最高价-3×ATR追踪。当前展示为参考测算，不代表已持仓。")
         a, b, c, d = st.columns(4)
         a.metric("参考止损价", f"{stop_price:.3f}")
         b.metric("建议股数", f"{shares:,}")
@@ -410,7 +432,7 @@ if st.button("获取行情并分析", type="primary"):
             st.warning("单笔风险预算已高于账户最大可接受亏损，请先调整风险参数。")
 
         st.subheader("历史回测")
-        st.caption(f"规则：MA20上穿MA60、收盘价高于MA20且RSI为50–70时产生信号；下一交易日开盘买入；ATR×2止损、设定盈亏比止盈、最长持仓到期退出。回测使用全部历史数据（{data['date'].iloc[0].date()}至{data['date'].iloc[-1].date()}），K线图仅展示最近180个交易日。A股按100股整数手；手续费按侧边栏参数估算。")
+        st.caption(f"规则：市场环境必须为上涨趋势；信号日收盘确认、下一交易日开盘买入；初始止损结合ATR×2与近10日结构低点；持仓期间按最高价-3×ATR追踪止损，收盘后更新、下一交易日生效；设定盈亏比止盈、最长持仓到期退出。回测使用全部历史数据（{data['date'].iloc[0].date()}至{data['date'].iloc[-1].date()}），K线图仅展示最近180个交易日。A股按100股整数手；手续费按侧边栏参数估算。")
         trades, curve = backtest_strategy(data, "buy_signal", asset_type, capital, risk_per_trade, reward_risk,
                                      int(max_holding), commission_pct, stock_stamp_pct, min_commission=5.0, lot_size=100)
         if not curve.empty:
@@ -432,7 +454,7 @@ if st.button("获取行情并分析", type="primary"):
             m5.metric("净盈亏", f"¥{net_profit:,.2f}")
             st.line_chart(curve.set_index("date")[["equity"]], height=240)
             st.write(f"盈利因子：**{profit_factor:.2f}**" if np.isfinite(profit_factor) else "盈利因子：**无亏损交易**")
-            st.caption("新版回测计入最低佣金、A股卖出印花税、次日开盘跳空止损/止盈，并按单笔风险预算及100股整数手计算仓位；回测末端未平仓仓位按市值估值，不伪造已完成交易。")
+            st.caption("新版回测计入最低佣金、A股卖出印花税、次日开盘跳空止损/止盈；初始止损参考近10日结构低点与ATR，动态止损只上移不下移，按收盘价更新并于下一交易日生效；回测末端未平仓仓位按市值估值。")
             if not trades.empty:
                 st.dataframe(trades, use_container_width=True, hide_index=True)
                 st.download_button("下载回测交易明细 CSV", trades.to_csv(index=False).encode("utf-8-sig"),
