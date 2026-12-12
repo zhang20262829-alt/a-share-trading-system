@@ -111,13 +111,15 @@ def add_indicators(df):
     vol_ok_pullback = (data["volume"] >= data["vol_ma20"] * 0.7) if "volume" in data.columns else pd.Series(True, index=data.index)
     data["pullback_signal"] = (
         trend_up & (data["low"] <= data["MA20"] * 1.015) &
-        (data["close"] >= data["MA20"]) & (data["close"] > data["open"]) &
+        (data["close"] >= data["MA20"]) & (data["close"].shift(1) < data["MA20"].shift(1)) &
+        (data["close"] > data["open"]) &
         data["RSI14"].between(45, 68) & vol_ok_pullback
     )
     prior_high20 = data["high"].rolling(20).max().shift(1)
     vol_ok_breakout = (data["volume"] >= data["vol_ma20"] * 1.2) if "volume" in data.columns else pd.Series(False, index=data.index)
     data["breakout_signal"] = (
-        trend_up & (data["close"] > prior_high20) & vol_ok_breakout &
+        trend_up & (data["close"] > prior_high20) &
+        (data["close"].shift(1) <= prior_high20.shift(1)) & vol_ok_breakout &
         data["RSI14"].between(50, 75)
     )
     return data
