@@ -147,7 +147,7 @@ def evaluate_signal_history(data, signal_col, kind, rr, hold_limit, commission, 
             result = "成功（净盈利）" if net > 0 else "失败（净亏损/持平）"
             records.append({"信号日期": signal_date, "策略": signal_col,
                 "次日买入日期": trade["买入日期"], "模拟买入价": trade["买入价"],
-                "止损价": trade["止损价"], "目标价": trade["目标价"],
+                "止损价": trade.get("最终止损价", trade.get("初始止损价", trade.get("止损价", np.nan))), "目标价": trade["目标价"],
                 "验证结果": result, "退出日期": trade["卖出日期"], "净收益率(%)": trade["收益率(%)"]})
         elif idx == len(data)-1:
             records.append({"信号日期": signal_date, "策略": signal_col, "次日买入日期": pd.NaT,
