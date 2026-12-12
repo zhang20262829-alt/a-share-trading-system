@@ -365,13 +365,34 @@ if st.button("获取行情并分析", type="primary"):
             st.caption("正确率按已完成验证的模拟交易中净收益为正的比例计算；它是历史样本统计，不代表未来成功概率。三种策略信号分别独立验证，可能出现日期重叠。")
             st.markdown("**三种策略独立组合回测对比**")
             comparison_rows = []
+            split_idx = max(61, int(len(data) * 0.7))
+            has_oos = split_idx < len(data) - 5
             for strategy_name, signal_col in strategy_map.items():
                 strategy_trades, strategy_curve = backtest_strategy(
                     data, signal_col, asset_type, capital, risk_per_trade, reward_risk,
                     int(max_holding), commission_pct, stock_stamp_pct, min_commission=5.0, lot_size=100
                 )
-                comparison_rows.append({"策略": strategy_name, **summarize_backtest(strategy_trades, strategy_curve, capital)})
+                full_summary = summarize_backtest(strategy_trades, strategy_curve, capital)
+                row_result = {"策略": strategy_name, **full_summary}
+                if has_oos:
+                    # 指标在全量历史上先计算，测试区间只截取时间尾段；首个测试日不继承训练期持仓。
+                    test_data = data.iloc[split_idx-1:].reset_index(drop=True)
+                    test_trades, test_curve = backtest_strategy(
+                        test_data, signal_col, asset_type, capital, risk_per_trade, reward_risk,
+                        int(max_holding), commission_pct, stock_stamp_pct, min_commission=5.0, lot_size=100
+                    )
+                    oos = summarize_backtest(test_trades, test_curve, capital)
+                    row_result.update({
+                        "样本外交易次数": oos["交易次数"],
+                        "样本外胜率(%)": oos["胜率(%)"],
+                        "样本外收益率(%)": oos["累计收益率(%)"],
+                        "样本外最大回撤(%)": oos["最大回撤(%)"],
+                        "样本外盈利因子": oos["盈利因子"]
+                    })
+                comparison_rows.append(row_result)
             st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
+            if has_oos:
+                st.caption(f"样本外区间为历史数据最后约30%（从{data.iloc[split_idx]['date'].date()}开始），没有用该区间调参。各策略独立回测，测试期不继承训练期持仓。样本外交易次数过少时，统计结论不可靠。")
             st.caption("对比表为每种策略各自独立运行的单策略组合回测，持仓期间不叠加新仓；不能把三条策略的收益简单相加。")
 
         st.subheader("风险预算测算（按最新收盘价示例）")
