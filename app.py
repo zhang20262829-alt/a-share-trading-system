@@ -156,7 +156,7 @@ def evaluate_signal_history(data, signal_col, kind, rr, hold_limit, commission, 
         else:
             records.append({"信号日期": signal_date, "策略": signal_col, "次日买入日期": pd.NaT,
                 "模拟买入价": np.nan, "止损价": np.nan, "目标价": np.nan,
-                "验证结果": "未执行（已有持仓）", "退出日期": pd.NaT, "净收益率(%)": np.nan})
+                "验证结果": "未完成（持仓中或信号未执行）", "退出日期": pd.NaT, "净收益率(%)": np.nan})
     return pd.DataFrame(records)
 
 
@@ -363,6 +363,16 @@ if st.button("获取行情并分析", type="primary"):
             st.caption(f"统计口径：次日开盘买入；ATR×2止损；目标盈亏比1:{reward_risk:g}；最长持有{int(max_holding)}个交易日；止盈止损同日触及时按止损优先；到期按收盘价退出并计入手续费。未走完验证周期且未触及止盈/止损的信号不计入正确率。")
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
             st.caption("正确率按已完成验证的模拟交易中净收益为正的比例计算；它是历史样本统计，不代表未来成功概率。三种策略信号分别独立验证，可能出现日期重叠。")
+            st.markdown("**三种策略独立组合回测对比**")
+            comparison_rows = []
+            for strategy_name, signal_col in strategy_map.items():
+                strategy_trades, strategy_curve = backtest_strategy(
+                    data, signal_col, asset_type, capital, risk_per_trade, reward_risk,
+                    int(max_holding), commission_pct, stock_stamp_pct, min_commission=5.0, lot_size=100
+                )
+                comparison_rows.append({"策略": strategy_name, **summarize_backtest(strategy_trades, strategy_curve, capital)})
+            st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
+            st.caption("对比表为每种策略各自独立运行的单策略组合回测，持仓期间不叠加新仓；不能把三条策略的收益简单相加。")
 
         st.subheader("风险预算测算（按最新收盘价示例）")
         a, b, c, d = st.columns(4)
