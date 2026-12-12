@@ -46,6 +46,7 @@ def backtest_strategy(data, signal_col, asset_type="A股", initial_cash=5000, ri
     cash, position, trades, curve = float(initial_cash), None, [], []
     tax = stamp_tax if asset_type == "A股" else 0.0
     for i, row in d.iterrows():
+        was_flat_at_open = position is None
         if position is not None:
             o, h, l = float(row.open), float(row.high), float(row.low)
             stop, target = position["stop"], position["target"]
@@ -66,7 +67,7 @@ def backtest_strategy(data, signal_col, asset_type="A股", initial_cash=5000, ri
                     "卖出价": exit_price, "数量": qty, "止损价": stop, "目标价": target,
                     "净盈亏": net, "收益率(%)": net/(entry*qty)*100, "持有交易日": held, "退出原因": reason})
                 position = None
-        if position is None and i > 0 and bool(d.iloc[i-1][signal_col]):
+        if was_flat_at_open and position is None and i > 0 and bool(d.iloc[i-1][signal_col]):
             sig = d.iloc[i-1]
             entry = float(row.open)
             atr = float(sig.ATR14) if pd.notna(sig.ATR14) else np.nan
