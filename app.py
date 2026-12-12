@@ -104,7 +104,77 @@ def add_indicators(df):
     data["above_ma20"] = data["close"] > data["MA20"]
     data["rsi_in_range"] = data["RSI14"].between(50, 70, inclusive="both")
     data["buy_signal"] = data["ma_cross_up"] & data["above_ma20"] & data["rsi_in_range"]
+
+    # 增加两类更贴近趋势波段的候选策略，所有信号均在当日收盘后确认。
+    data["vol_ma20"] = data["volume"].rolling(20).mean() if "volume" in data.columns else np.nan
+    trend_up = (data["MA20"] > data["MA60"]) & (data["MA60"] > data["MA60"].shift(5)) & (data["close"] > data["MA60"])
+    vol_ok_pullback = (data["volume"] >= data["vol_ma20"] * 0.7) if "volume" in data.columns else pd.Series(True, index=data.index)
+    data["pullback_signal"] = (
+        trend_up & (data["low"] <= data["MA20"] * 1.015) &
+        (data["close"] >= data["MA20"]) & (data["close"] > data["open"]) &
+        data["RSI14"].between(45, 68) & vol_ok_pullback
+    )
+    prior_high20 = data["high"].rolling(20).max().shift(1)
+    vol_ok_breakout = (data["volume"] >= data["vol_ma20"] * 1.2) if "volume" in data.columns else pd.Series(False, index=data.index)
+    data["breakout_signal"] = (
+        trend_up & (data["close"] > prior_high20) & vol_ok_breakout &
+        data["RSI14"].between(50, 75)
+    )
     return data
+
+
+def evaluate_signal_history(data, signal_col, kind, rr, hold_limit, commission, stamp_tax):
+    """逐个信号独立验证：次日开盘买入，ATR×2止损，按盈亏比止盈，最多持有hold_limit个交易日。"""
+    records = []
+    signal_indices = data.index[data[signal_col].fillna(False)]
+    for signal_i in signal_indices:
+        signal_row = data.iloc[signal_i]
+        if signal_i + 1 >= len(data):
+            records.append({"信号日期": signal_row["date"], "策略": signal_col, "次日买入日期": pd.NaT,
+                            "模拟买入价": np.nan, "止损价": np.nan, "目标价": np.nan,
+                            "验证结果": "等待下一交易日", "退出日期": pd.NaT, "净收益率(%)": np.nan})
+            continue
+        entry_row = data.iloc[signal_i + 1]
+        entry = float(entry_row["open"])
+        atr = float(signal_row["ATR14"]) if pd.notna(signal_row["ATR14"]) else entry * 0.03
+        stop = max(0.01, entry - 2 * atr)
+        risk = entry - stop
+        if not np.isfinite(entry) or entry <= 0 or risk <= 0:
+            continue
+        target = entry + risk * rr
+        final_i = min(signal_i + hold_limit, len(data) - 1)
+        planned_final_i = signal_i + hold_limit
+        exit_price, exit_i, reason = None, None, None
+        for j in range(signal_i + 1, final_i + 1):
+            bar = data.iloc[j]
+            # 同一根日K同时触及止损和止盈时，按止损优先，避免高估正确率。
+            if float(bar["low"]) <= stop:
+                exit_price, exit_i, reason = stop, j, "止损"
+                break
+            if float(bar["high"]) >= target:
+                exit_price, exit_i, reason = target, j, "止盈"
+                break
+        if exit_price is None and planned_final_i < len(data):
+            exit_price, exit_i, reason = float(data.iloc[planned_final_i]["close"]), planned_final_i, "持有期满"
+        if exit_price is None:
+            records.append({"信号日期": signal_row["date"], "策略": signal_col, "次日买入日期": entry_row["date"],
+                            "模拟买入价": entry, "止损价": stop, "目标价": target,
+                            "验证结果": "待验证（未来数据不足）", "退出日期": pd.NaT, "净收益率(%)": np.nan})
+            continue
+        fee_rate = (entry + exit_price) * commission
+        if kind == "A股":
+            fee_rate += exit_price * stamp_tax
+        net_return = (exit_price - entry - fee_rate) / entry * 100
+        if reason == "止盈":
+            result = "成功（达到止盈）"
+        elif reason == "止损":
+            result = "失败（触发止损）"
+        else:
+            result = "成功（到期仍盈利）" if net_return > 0 else "失败（到期亏损/持平）"
+        records.append({"信号日期": signal_row["date"], "策略": signal_col, "次日买入日期": entry_row["date"],
+                        "模拟买入价": entry, "止损价": stop, "目标价": target,
+                        "验证结果": result, "退出日期": data.iloc[exit_i]["date"], "净收益率(%)": net_return})
+    return pd.DataFrame(records)
 
 def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stamp_tax):
     """信号日收盘确认，下一交易日开盘成交；止损/止盈同日触及时按止损优先的保守假设。"""
@@ -220,11 +290,17 @@ if st.button("获取行情并分析", type="primary"):
                                      low=plot_data["low"], close=plot_data["close"], name="日K线"), row=1, col=1)
         fig.add_trace(go.Scatter(x=plot_data["date"], y=plot_data["MA20"], name="MA20", line=dict(width=1.4)), row=1, col=1)
         fig.add_trace(go.Scatter(x=plot_data["date"], y=plot_data["MA60"], name="MA60", line=dict(width=1.4)), row=1, col=1)
-        buys = plot_data[plot_data["buy_signal"]]
-        if not buys.empty:
-            fig.add_trace(go.Scatter(x=buys["date"], y=buys["low"] * 0.985, mode="markers+text",
-                                     text=["买入"] * len(buys), textposition="bottom center",
-                                     marker=dict(symbol="triangle-up", size=11), name="信号日（次日开盘模拟买入）"), row=1, col=1)
+        marker_specs = [
+            ("buy_signal", "均线金叉", "triangle-up", 11),
+            ("pullback_signal", "回踩MA20企稳", "circle", 9),
+            ("breakout_signal", "放量突破20日高点", "diamond", 10),
+        ]
+        for signal_col, signal_name, marker_symbol, marker_size in marker_specs:
+            marked = plot_data[plot_data[signal_col].fillna(False)]
+            if not marked.empty:
+                fig.add_trace(go.Scatter(x=marked["date"], y=marked["low"] * 0.985,
+                                         mode="markers", marker=dict(symbol=marker_symbol, size=marker_size),
+                                         name=signal_name), row=1, col=1)
         if "volume" in plot_data.columns:
             fig.add_trace(go.Bar(x=plot_data["date"], y=plot_data["volume"], name="成交量"), row=2, col=1)
         fig.update_layout(height=680, xaxis_rangeslider_visible=False, legend_orientation="h",
@@ -253,17 +329,53 @@ if st.button("获取行情并分析", type="primary"):
             else:
                 st.caption("当前全部历史数据中尚未出现符合条件的信号。")
 
-        signal_data = data.copy()
-        signal_data["次日模拟买入日期"] = signal_data["date"].shift(-1)
-        signal_data["次日开盘参考价"] = signal_data["open"].shift(-1)
-        recent_signals = signal_data.loc[signal_data["buy_signal"],
-            ["date", "次日模拟买入日期", "close", "次日开盘参考价", "MA20", "MA60", "RSI14"]].tail(10).copy()
-        if not recent_signals.empty:
-            recent_signals = recent_signals.rename(columns={"date":"信号日期", "close":"信号日收盘价"})
-            st.caption("以下是全历史最近10次信号。图上的三角形标记在信号日；回测实际按紧接着的下一交易日开盘价模拟买入。")
-            st.dataframe(recent_signals, use_container_width=True, hide_index=True)
+        st.subheader("最近10个交易日买点与信号正确率验证")
+        strategy_map = {
+            "均线金叉": "buy_signal",
+            "回踩MA20企稳": "pullback_signal",
+            "放量突破20日高点": "breakout_signal",
+        }
+        accuracy_frames = []
+        recent_frames = []
+        recent_start = max(0, len(data) - 10)
+        for strategy_name, signal_col in strategy_map.items():
+            checked = evaluate_signal_history(data, signal_col, asset_type, reward_risk,
+                                              int(max_holding), commission_pct, stock_stamp_pct)
+            if not checked.empty:
+                checked["策略名称"] = strategy_name
+                accuracy_frames.append(checked)
+                checked["信号索引"] = checked["信号日期"].map(
+                    {d: i for i, d in enumerate(data["date"])}
+                )
+                recent_frames.append(checked[checked["信号索引"] >= recent_start].copy())
+
+        if recent_frames and any(not frame.empty for frame in recent_frames):
+            recent_table = pd.concat(recent_frames, ignore_index=True)
+            recent_table = recent_table[["信号日期", "策略名称", "次日买入日期", "模拟买入价",
+                                         "止损价", "目标价", "验证结果", "退出日期", "净收益率(%)"]]
+            st.caption("只展示最近10个交易日内实际出现的信号，不再回溯展示几年前的最近10次信号。信号日收盘后确认，次日开盘模拟买入。")
+            st.dataframe(recent_table.sort_values(["信号日期", "策略名称"], ascending=[False, True]),
+                         use_container_width=True, hide_index=True)
         else:
-            st.info("当前全部历史数据中没有符合条件的买入信号。")
+            st.info("最近10个交易日内没有触发这三类买入策略。")
+
+        if accuracy_frames:
+            all_checks = pd.concat(accuracy_frames, ignore_index=True)
+            all_checks = all_checks[all_checks["验证结果"].isin(
+                ["成功（达到止盈）", "成功（到期仍盈利）", "失败（触发止损）", "失败（到期亏损/持平）"]
+            )]
+            summary_rows = []
+            for strategy_name in strategy_map:
+                subset = all_checks[all_checks["策略名称"] == strategy_name]
+                total = len(subset)
+                wins_count = subset["验证结果"].str.startswith("成功").sum()
+                summary_rows.append({"买入策略": strategy_name, "已验证信号数": total,
+                                     "盈利次数": int(wins_count), "亏损次数": int(total - wins_count),
+                                     "正确率/盈利率(%)": round(wins_count / total * 100, 1) if total else np.nan})
+            st.markdown("**历史信号正确率对比**")
+            st.caption(f"统计口径：次日开盘买入；ATR×2止损；目标盈亏比1:{reward_risk:g}；最长持有{int(max_holding)}个交易日；止盈止损同日触及时按止损优先；到期按收盘价退出并计入手续费。未走完验证周期且未触及止盈/止损的信号不计入正确率。")
+            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+            st.caption("正确率按已完成验证的模拟交易中净收益为正的比例计算；它是历史样本统计，不代表未来成功概率。三种策略信号分别独立验证，可能出现日期重叠。")
 
         st.subheader("风险预算测算（按最新收盘价示例）")
         a, b, c, d = st.columns(4)
