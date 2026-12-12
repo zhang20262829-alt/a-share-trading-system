@@ -4,6 +4,7 @@ import numpy as np
 import akshare as ak
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from strategy_engine import add_indicators as add_strategy_indicators, backtest_strategy, summarize_backtest
 
 st.set_page_config(page_title="A股智能分析系统", page_icon="📈", layout="wide")
 st.title("📈 A股智能分析系统")
@@ -126,57 +127,38 @@ def add_indicators(df):
 
 
 def evaluate_signal_history(data, signal_col, kind, rr, hold_limit, commission, stamp_tax):
-    """逐个信号独立验证：次日开盘买入，ATR×2止损，按盈亏比止盈，最多持有hold_limit个交易日。"""
+    """按真实持仓顺序验证单一策略；持仓期间出现的后续信号不重复开仓。"""
+    trades, _ = backtest_strategy(
+        data, signal_col, asset_type=kind, initial_cash=5000, risk_budget=100,
+        reward_risk=rr, max_holding=hold_limit, commission=commission,
+        stamp_tax=stamp_tax, min_commission=5.0, lot_size=100
+    )
+    completed = {}
+    if not trades.empty:
+        for _, trade in trades.iterrows():
+            completed[pd.Timestamp(trade["信号日期"])] = trade
     records = []
-    signal_indices = data.index[data[signal_col].fillna(False)]
-    for signal_i in signal_indices:
-        signal_row = data.iloc[signal_i]
-        if signal_i + 1 >= len(data):
-            records.append({"信号日期": signal_row["date"], "策略": signal_col, "次日买入日期": pd.NaT,
-                            "模拟买入价": np.nan, "止损价": np.nan, "目标价": np.nan,
-                            "验证结果": "等待下一交易日", "退出日期": pd.NaT, "净收益率(%)": np.nan})
-            continue
-        entry_row = data.iloc[signal_i + 1]
-        entry = float(entry_row["open"])
-        atr = float(signal_row["ATR14"]) if pd.notna(signal_row["ATR14"]) else entry * 0.03
-        stop = max(0.01, entry - 2 * atr)
-        risk = entry - stop
-        if not np.isfinite(entry) or entry <= 0 or risk <= 0:
-            continue
-        target = entry + risk * rr
-        final_i = min(signal_i + hold_limit, len(data) - 1)
-        planned_final_i = signal_i + hold_limit
-        exit_price, exit_i, reason = None, None, None
-        for j in range(signal_i + 1, final_i + 1):
-            bar = data.iloc[j]
-            # 同一根日K同时触及止损和止盈时，按止损优先，避免高估正确率。
-            if float(bar["low"]) <= stop:
-                exit_price, exit_i, reason = stop, j, "止损"
-                break
-            if float(bar["high"]) >= target:
-                exit_price, exit_i, reason = target, j, "止盈"
-                break
-        if exit_price is None and planned_final_i < len(data):
-            exit_price, exit_i, reason = float(data.iloc[planned_final_i]["close"]), planned_final_i, "持有期满"
-        if exit_price is None:
-            records.append({"信号日期": signal_row["date"], "策略": signal_col, "次日买入日期": entry_row["date"],
-                            "模拟买入价": entry, "止损价": stop, "目标价": target,
-                            "验证结果": "待验证（未来数据不足）", "退出日期": pd.NaT, "净收益率(%)": np.nan})
-            continue
-        fee_rate = (entry + exit_price) * commission
-        if kind == "A股":
-            fee_rate += exit_price * stamp_tax
-        net_return = (exit_price - entry - fee_rate) / entry * 100
-        if reason == "止盈":
-            result = "成功（达到止盈）"
-        elif reason == "止损":
-            result = "失败（触发止损）"
+    for idx in data.index[data[signal_col].fillna(False)]:
+        signal_row = data.iloc[idx]
+        signal_date = pd.Timestamp(signal_row["date"])
+        trade = completed.get(signal_date)
+        if trade is not None:
+            net = float(trade["净盈亏"])
+            result = "成功（净盈利）" if net > 0 else "失败（净亏损/持平）"
+            records.append({"信号日期": signal_date, "策略": signal_col,
+                "次日买入日期": trade["买入日期"], "模拟买入价": trade["买入价"],
+                "止损价": trade["止损价"], "目标价": trade["目标价"],
+                "验证结果": result, "退出日期": trade["卖出日期"], "净收益率(%)": trade["收益率(%)"]})
+        elif idx == len(data)-1:
+            records.append({"信号日期": signal_date, "策略": signal_col, "次日买入日期": pd.NaT,
+                "模拟买入价": np.nan, "止损价": np.nan, "目标价": np.nan,
+                "验证结果": "等待下一交易日", "退出日期": pd.NaT, "净收益率(%)": np.nan})
         else:
-            result = "成功（到期仍盈利）" if net_return > 0 else "失败（到期亏损/持平）"
-        records.append({"信号日期": signal_row["date"], "策略": signal_col, "次日买入日期": entry_row["date"],
-                        "模拟买入价": entry, "止损价": stop, "目标价": target,
-                        "验证结果": result, "退出日期": data.iloc[exit_i]["date"], "净收益率(%)": net_return})
+            records.append({"信号日期": signal_date, "策略": signal_col, "次日买入日期": pd.NaT,
+                "模拟买入价": np.nan, "止损价": np.nan, "目标价": np.nan,
+                "验证结果": "未执行（已有持仓）", "退出日期": pd.NaT, "净收益率(%)": np.nan})
     return pd.DataFrame(records)
+
 
 def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stamp_tax):
     """信号日收盘确认，下一交易日开盘成交；止损/止盈同日触及时按止损优先的保守假设。"""
@@ -260,7 +242,7 @@ def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stam
 if st.button("获取行情并分析", type="primary"):
     try:
         with st.spinner("正在获取公开行情并计算指标…"):
-            data = add_indicators(load_history(asset_type, symbol, adjust_map.get(adjust, "")))
+            data = add_strategy_indicators(load_history(asset_type, symbol, adjust_map.get(adjust, "")))
         if len(data) < 60:
             st.warning("历史数据不足60个交易日，MA60和买入信号的参考价值有限。")
         last = data.iloc[-1]
@@ -395,8 +377,8 @@ if st.button("获取行情并分析", type="primary"):
 
         st.subheader("历史回测")
         st.caption(f"规则：MA20上穿MA60、收盘价高于MA20且RSI为50–70时产生信号；下一交易日开盘买入；ATR×2止损、设定盈亏比止盈、最长持仓到期退出。回测使用全部历史数据（{data['date'].iloc[0].date()}至{data['date'].iloc[-1].date()}），K线图仅展示最近180个交易日。A股按100股整数手；手续费按侧边栏参数估算。")
-        trades, curve = run_backtest(data, asset_type, capital, risk_per_trade, reward_risk,
-                                     int(max_holding), commission_pct, stock_stamp_pct)
+        trades, curve = backtest_strategy(data, "buy_signal", asset_type, capital, risk_per_trade, reward_risk,
+                                     int(max_holding), commission_pct, stock_stamp_pct, min_commission=5.0, lot_size=100)
         if not curve.empty:
             curve["peak"] = curve["equity"].cummax()
             curve["drawdown"] = curve["equity"] / curve["peak"] - 1
@@ -416,6 +398,7 @@ if st.button("获取行情并分析", type="primary"):
             m5.metric("净盈亏", f"¥{net_profit:,.2f}")
             st.line_chart(curve.set_index("date")[["equity"]], height=240)
             st.write(f"盈利因子：**{profit_factor:.2f}**" if np.isfinite(profit_factor) else "盈利因子：**无亏损交易**")
+            st.caption("新版回测计入最低佣金、A股卖出印花税、次日开盘跳空止损/止盈，并按单笔风险预算及100股整数手计算仓位；回测末端未平仓仓位按市值估值，不伪造已完成交易。")
             if not trades.empty:
                 st.dataframe(trades, use_container_width=True, hide_index=True)
                 st.download_button("下载回测交易明细 CSV", trades.to_csv(index=False).encode("utf-8-sig"),
