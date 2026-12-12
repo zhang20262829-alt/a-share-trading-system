@@ -381,7 +381,7 @@ if st.button("获取行情并分析", type="primary"):
                                      "盈利次数": int(wins_count), "亏损次数": int(total - wins_count),
                                      "正确率/盈利率(%)": round(wins_count / total * 100, 1) if total else np.nan})
             st.markdown("**历史信号正确率对比**")
-            st.caption(f"统计口径：次日开盘买入；ATR×2止损；目标盈亏比1:{reward_risk:g}；最长持有{int(max_holding)}个交易日；止盈止损同日触及时按止损优先；到期按收盘价退出并计入手续费。未走完验证周期且未触及止盈/止损的信号不计入正确率。")
+            st.caption(f"统计口径：仅在上涨趋势环境中执行；次日开盘买入；初始止损结合ATR×2与近10日结构低点；盈利达到1R后止损至少抬至成本价，并按最高价-3×ATR动态追踪（收盘更新、次日生效）；目标盈亏比1:{reward_risk:g}；最长持有{int(max_holding)}个交易日；未走完验证周期的信号不计入正确率。")
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
             st.caption("正确率按已完成验证的模拟交易中净收益为正的比例计算；它是历史样本统计，不代表未来成功概率。三种策略信号分别独立验证，可能出现日期重叠。")
             st.markdown("**三种策略独立组合回测对比**")
