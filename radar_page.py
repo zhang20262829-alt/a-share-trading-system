@@ -5,15 +5,17 @@ import akshare as ak
 import pandas as pd
 import streamlit as st
 
-from radar_scan import build_leader_radar, attach_pool, compare_scans, scan_groups
+from board_sources import scan_boards, source_of
+from radar_scan import attach_pool, compare_scans, scan_groups
 from leader_review import prepare_events, summarize_events
 
 SOURCE = "https://github.com/DANGNIANQIN/astock-sample-library/tree/26d5d524acc0d601b0f86bcf26c27f655c0d60a0"
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_scan(day):
-    sectors, stocks, notes = build_leader_radar(ak)
+def load_scan(day, source):
+    sectors, stocks, notes, provider = scan_boards(ak, source)
+    stocks["行情源"] = provider
     try:
         pool = ak.stock_zt_pool_em(date=day)
         if pool is None or pool.empty:
@@ -36,13 +38,14 @@ def export(df, label, name):
 
 def live():
     st.caption("各取涨幅前 6 的行业与概念板块，分别筛选启动观察和综合排名。行情缓存 60 秒。")
+    source = st.radio("板块行情源", ["自动", "新浪", "东方财富"], horizontal=True)
     if st.button("扫描强势板块", type="primary", key="run_leader_radar"):
         try:
             day = pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y%m%d")
             with st.spinner("正在读取行业、概念成分股及今日涨停池…"):
-                result = load_scan(day)
+                result = load_scan(day, source)
             old = st.session_state.get("radar_first")
-            if old is None or old["采集时间"].iat[0][:10] != result[1]["采集时间"].iat[0][:10]:
+            if old is None or source_of(old) != source_of(result[1]) or old["采集时间"].iat[0][:10] != result[1]["采集时间"].iat[0][:10]:
                 st.session_state["radar_first"] = result[1]
             st.session_state["radar_scan"] = result
         except Exception as exc:
@@ -52,7 +55,7 @@ def live():
         return
     sectors, stocks, notes = st.session_state["radar_scan"]
     stamp = stocks["采集时间"].iat[0]
-    st.caption(f"采集完成于北京时间 {stamp}，并非交易所行情时间。休市时可能显示上一交易日数据。")
+    st.caption(f"板块来源 {source_of(stocks)} · 采集完成于北京时间 {stamp}，并非交易所行情时间。休市时可能显示上一交易日数据。")
     for note in notes:
         if "异常" in note or "未能" in note or "为空" in note:
             st.warning(note)
@@ -89,7 +92,7 @@ def live():
 
 def followup():
     st.write("早盘筛出的股票，稍后还排在同一板块前三吗？")
-    st.caption("默认对比本次会话当天首次与最新扫描。至少间隔 5 分钟再点一次扫描。也可以上传同一交易日的完整快照替代其中任意一次。")
+    st.caption("默认对比本次会话当天首次与最新扫描。切换实际行情源时重新开始。至少间隔 5 分钟再点一次扫描。也可以上传同一交易日的完整快照替代其中任意一次。")
     a = st.file_uploader("较早的完整快照（可选）", type="csv", key="radar_start")
     b = st.file_uploader("后一次完整快照（可选）", type="csv", key="radar_end")
     if a is None and "radar_first" not in st.session_state:
@@ -103,6 +106,8 @@ def followup():
         if a is None and b is None and pd.Timestamp(last["采集时间"].iat[0]) - pd.Timestamp(first["采集时间"].iat[0]) < pd.Timedelta(minutes=5):
             st.info(f"已保留首次扫描 {first['采集时间'].iat[0]}，等待间隔满 5 分钟后的新扫描。")
             return
+        if source_of(first) != source_of(last):
+            raise ValueError("两次扫描必须使用相同行情源")
         result = compare_scans(first, last)
         st.caption(f"{first['采集时间'].iat[0]} → {last['采集时间'].iat[0]} · 北京时间")
         show_table(scan_groups(result))
