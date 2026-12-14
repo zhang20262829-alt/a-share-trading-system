@@ -5,7 +5,7 @@ import akshare as ak
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from strategy_engine import add_indicators as add_strategy_indicators, backtest_strategy, summarize_backtest, initial_stop_price
-from leader_radar import build_leader_radar
+from radar_page import render_radar
 
 st.set_page_config(page_title="A股智能分析系统", page_icon="📈", layout="wide")
 st.title("📈 A股智能分析系统")
@@ -241,43 +241,8 @@ def run_backtest(data, kind, cash, risk_budget, rr, hold_limit, commission, stam
     return pd.DataFrame(trades), pd.DataFrame(equity_curve)
 
 st.divider()
-st.header("🚀 A股龙头雷达 V1.0")
-st.caption("全市场板块扫描 · 板块相对强度 · 龙头候选排序。评分用于研究筛选，不代表上涨概率或买入建议。")
-
-@st.cache_data(ttl=300, show_spinner=False)
-def load_leader_radar_cached():
-    return build_leader_radar(ak)
-
-if st.button("扫描全市场龙头候选", type="primary", key="run_leader_radar"):
-    try:
-        with st.spinner("正在扫描行业、概念板块及其成分股，请稍候…"):
-            sector_rank, leader_candidates, radar_notes = load_leader_radar_cached()
-        st.subheader("最强板块排名")
-        st.dataframe(sector_rank.head(12), use_container_width=True, hide_index=True)
-        st.subheader("龙头候选排名")
-        display_cols = ["代码", "名称", "所属板块", "板块类型", "涨跌幅", "板块涨幅",
-                        "LRI", "成交额", "换手率", "龙头评分", "候选阶段", "筛选提示"]
-        display_cols = [c for c in display_cols if c in leader_candidates.columns]
-        st.dataframe(leader_candidates[display_cols].head(30), use_container_width=True, hide_index=True)
-        if not leader_candidates.empty:
-            top = leader_candidates.iloc[0]
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("当前领先候选", f"{top['名称']}（{top['代码']}）")
-            m2.metric("龙头评分", f"{top['龙头评分']:.1f}/100")
-            m3.metric("个股涨幅", f"{top['涨跌幅']:+.2f}%")
-            m4.metric("相对板块强度 LRI", f"{top['LRI']:+.2f}%")
-        st.download_button(
-            "下载龙头候选 CSV",
-            leader_candidates.to_csv(index=False).encode("utf-8-sig"),
-            file_name="a_share_leader_candidates.csv",
-            mime="text/csv",
-        )
-        with st.expander("数据口径与限制", expanded=True):
-            for note in radar_notes:
-                st.write("- " + note)
-    except Exception as exc:
-        st.error(f"龙头雷达扫描失败：{exc}")
-        st.info("可能是 AkShare 接口暂时不可用、数据字段更新或访问受限。请稍后重试。")
+render_radar()
+st.divider()
 
 if st.button("获取行情并分析", type="primary"):
     try:
