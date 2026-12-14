@@ -5,7 +5,7 @@ import akshare as ak
 import pandas as pd
 import streamlit as st
 
-from leader_radar import build_leader_radar, attach_pool, compare_scans, scan_groups
+from radar_scan import build_leader_radar, attach_pool, compare_scans, scan_groups
 from leader_review import prepare_events, summarize_events
 
 SOURCE = "https://github.com/DANGNIANQIN/astock-sample-library/tree/26d5d524acc0d601b0f86bcf26c27f655c0d60a0"
