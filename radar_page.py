@@ -8,6 +8,7 @@ import streamlit as st
 from board_sources import scan_boards, source_of
 from radar_scan import attach_pool, compare_scans, scan_groups
 from leader_review import prepare_events, summarize_events
+from validation_page import validation_view
 
 SOURCE = "https://github.com/DANGNIANQIN/astock-sample-library/tree/26d5d524acc0d601b0f86bcf26c27f655c0d60a0"
 
@@ -153,7 +154,8 @@ def history():
 def render_radar():
     st.header("A股龙头雷达 V1.1")
     st.caption("评分用于板块内比较，不能换算为上涨概率。")
-    for tab, page in zip(st.tabs(["候选扫描", "盘中验证", "涨停复盘"]), [live, followup, history]):
+    for tab, page in zip(st.tabs(["候选扫描", "盘中验证", "涨停复盘", "准确率验证"]),
+                         [live, followup, history, validation_view]):
         with tab:
             try:
                 page()
