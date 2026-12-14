@@ -108,7 +108,7 @@ def score_board_members(members: pd.DataFrame, board_name: str, board_pct: float
     lri_scaled = ((d["LRI"].clip(-5, 8) + 5) / 13 * 100).clip(0, 100)
     d["相对强度分"] = lri_scaled * 0.20
     d["成交活跃分"] = _percentile_score(np.log1p(d["成交额"].clip(lower=0))) * 0.15
-    d["涨停表现分"] = np.where(d["接近涨停"], 15.0, np.where(d["涨跌幅"] >= 7, 9.0, 0.0))
+    d["涨停表现分"] = np.where(d["接近涨停"], 20.0, np.where(d["涨跌幅"] >= 7, 12.0, 0.0))
     turnover = d["换手率"].fillna(0)
     turnover_score = np.where(
         turnover.between(2, 20), 100,
